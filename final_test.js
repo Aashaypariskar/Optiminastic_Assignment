@@ -1,6 +1,6 @@
 const axios = require('axios');
 
-const BASE_URL = 'http://localhost:3000';
+const BASE_URL = 'http://127.0.0.1:3000';
 const ADMIN_CLIENT_ID = 'client_admin_test';
 const CLIENT_ID = 'client_user_test';
 const IDEMPOTENCY_KEY = 'idempotency_key_' + Date.now();

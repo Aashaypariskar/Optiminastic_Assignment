@@ -5,34 +5,65 @@ const walletService = require('./wallet.service');
 const fulfillmentService = require('./fulfillment.service');
 
 class OrderService {
-    async createOrder(client_id, amount) {
-        let session = null;
+    /**
+     * Helper to start a session safely.
+     * Standalone MongoDB instances do not support sessions or transactions.
+     */
+    async _getSafeSession() {
         try {
-            session = await mongoose.startSession();
+            const client = mongoose.connection?.client;
+            if (!client) return null;
+
+            // In Mongoose/MongoDB driver 4.x+, the topology type is the most reliable check
+            const topologyType = client.topology?.description?.type ||
+                client.topology?.s?.description?.type;
+
+            // Transasctions require ReplicaSet or Sharded topology
+            const supportsTransactions = topologyType &&
+                (topologyType.includes('ReplicaSet') || topologyType === 'Sharded');
+
+            if (!supportsTransactions) {
+                console.log(`[DB] Standalone topology (${topologyType}) detected. Bypassing transactions.`);
+                return null;
+            }
+
+            const session = await mongoose.startSession();
             session.startTransaction();
+            return session;
         } catch (err) {
-            session = null;
+            console.warn('[DB] Failed to start session:', err.message);
+            return null;
         }
+    }
+
+    async createOrder(client_id, amount) {
+        let session = await this._getSafeSession();
 
         let order;
         try {
-            // 1. Create order
-            const createdOrders = await Order.create([{
+            const orderData = {
                 client_id,
                 amount,
                 status: 'created'
-            }], session ? { session } : {});
-            order = createdOrders[0];
+            };
+
+            // 1. Create order
+            if (session) {
+                const createdOrders = await Order.create([orderData], { session });
+                order = createdOrders[0];
+            } else {
+                order = await Order.create(orderData);
+            }
 
             // 2. Deduct from wallet
             await walletService.debitWallet(client_id, amount, order._id.toString(), session);
 
             // 3. Update ledger entry to type 'order'
-            await Transaction.findOneAndUpdate(
-                { reference_id: order._id.toString(), client_id },
-                { type: 'order' },
-                session ? { session } : {}
-            );
+            const query = { reference_id: order._id.toString(), client_id };
+            const update = { type: 'order' };
+            const options = session ? { session, new: true } : { new: true };
+
+            await Transaction.findOneAndUpdate(query, update, options);
 
             if (session) await session.commitTransaction();
         } catch (error) {
@@ -43,7 +74,7 @@ class OrderService {
             if (session) session.endSession();
         }
 
-        // 4. Fulfillment
+        // 4. Fulfillment (Outside transaction)
         try {
             const fulfillment = await fulfillmentService.callFulfillment(client_id, order._id);
 
@@ -58,6 +89,7 @@ class OrderService {
             await order.save();
             return order;
         } catch (error) {
+            console.error('Fulfillment error:', error.message);
             order.status = 'failed';
             await order.save();
             await this.compensateRefund(client_id, amount, order._id.toString());
